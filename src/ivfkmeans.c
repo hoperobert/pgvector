@@ -7,6 +7,7 @@
 #include "fmgr.h"
 #include "ivfflat.h"
 #include "miscadmin.h"
+#include "utils/float.h"		/* for M_PI with MSVC */
 #include "utils/memutils.h"
 #include "utils/relcache.h"
 
@@ -43,8 +44,10 @@ typedef struct EmeansState
 	VectorArray centers;		/* c_j = S_j / N_j, in the index type */
 	float	   *sums;			/* S_j: moving average of batch sums */
 	double	   *counts;			/* N_j: moving average of batch counts */
-	float	   *batchSums;		/* s_j: sum of points assigned this batch */
-	int		   *batchCounts;	/* n_j: count of points assigned this batch */
+	int		   *groupCounts;	/* n_j: points assigned in the current group */
+	int		   *groupStarts;	/* where each center's points start in grouped */
+	int		   *grouped;		/* sample indices ordered by center */
+	float	   *groupSum;		/* s_j for one center */
 	float	   *scratch;
 	Pointer		candidate;
 	MemoryContext normCtx;
@@ -272,42 +275,86 @@ ReviveDeadCenters(EmeansState * state)
 }
 
 /*
+ * Order samples by assigned center with a counting sort, so each center's
+ * points can be summed with a single vector of scratch space
+ */
+static void
+GroupByCenter(EmeansState * state, const int *indices, int length, const int *assignments)
+{
+	int			start = 0;
+
+	memset(state->groupCounts, 0, sizeof(int) * state->numCenters);
+
+	for (int b = 0; b < length; b++)
+		state->groupCounts[assignments[indices[b]]]++;
+
+	for (int j = 0; j < state->numCenters; j++)
+	{
+		state->groupStarts[j] = start;
+		start += state->groupCounts[j];
+	}
+
+	for (int b = 0; b < length; b++)
+		state->grouped[state->groupStarts[assignments[indices[b]]]++] = indices[b];
+
+	/* Filling moved each start to the next center's, so shift back */
+	for (int j = 0; j < state->numCenters; j++)
+		state->groupStarts[j] -= state->groupCounts[j];
+}
+
+/*
+ * Sum the points grouped under a center
+ */
+static float *
+GroupSum(EmeansState * state, int center)
+{
+	const int  *members = state->grouped + state->groupStarts[center];
+
+	memset(state->groupSum, 0, sizeof(float) * state->dimensions);
+
+	for (int m = 0; m < state->groupCounts[center]; m++)
+		state->typeInfo->sumCenter(VectorArrayGet(state->samples, members[m]), state->dimensions, state->groupSum);
+
+	return state->groupSum;
+}
+
+/*
  * Assign a batch and fold it into the moving averages (Eq. 2)
  */
 static void
 UpdateBatch(EmeansState * state, const int *batch, int batchSize, double step, int *assignments)
 {
-	Size		sumsLength = (Size) state->numCenters * state->dimensions;
-
-	memset(state->batchSums, 0, sizeof(float) * sumsLength);
-	memset(state->batchCounts, 0, sizeof(int) * state->numCenters);
-
 	for (int b = 0; b < batchSize; b++)
 	{
 		int			i = batch[b];
-		Pointer		sample = VectorArrayGet(state->samples, i);
-		int			center;
 
 		/* Can take a while, so ensure we can interrupt */
 		CHECK_FOR_INTERRUPTS();
 
-		center = ClosestCenter(state, PointerGetDatum(sample));
-		assignments[i] = center;
-
-		state->typeInfo->sumCenter(sample, state->dimensions, state->batchSums + (Size) center * state->dimensions);
-		state->batchCounts[center]++;
+		assignments[i] = ClosestCenter(state, PointerGetDatum(VectorArrayGet(state->samples, i)));
 	}
 
-	for (Size i = 0; i < sumsLength; i++)
-		state->sums[i] = (1 - step) * state->sums[i] + step * state->batchSums[i];
+	GroupByCenter(state, batch, batchSize, assignments);
 
 	for (int j = 0; j < state->numCenters; j++)
 	{
-		state->counts[j] = (1 - step) * state->counts[j] + step * state->batchCounts[j];
+		float	   *sum = CenterSum(state, j);
+
+		state->counts[j] = (1 - step) * state->counts[j] + step * state->groupCounts[j];
+
+		for (int i = 0; i < state->dimensions; i++)
+			sum[i] *= 1 - step;
 
 		/* Centers without points keep their position since S_j and N_j decay together */
-		if (state->batchCounts[j] > 0)
+		if (state->groupCounts[j] > 0)
+		{
+			float	   *groupSum = GroupSum(state, j);
+
+			for (int i = 0; i < state->dimensions; i++)
+				sum[i] += step * groupSum[i];
+
 			SetCenter(state, j);
+		}
 	}
 }
 
@@ -316,26 +363,17 @@ UpdateBatch(EmeansState * state, const int *batch, int batchSize, double step, i
  * in the last epoch, which can only lower the loss
  */
 static void
-FinalizeCenters(EmeansState * state, const int *assignments)
+FinalizeCenters(EmeansState * state, const int *order, const int *assignments)
 {
-	memset(state->batchSums, 0, sizeof(float) * state->numCenters * state->dimensions);
-	memset(state->batchCounts, 0, sizeof(int) * state->numCenters);
-
-	for (int i = 0; i < state->samples->length; i++)
-	{
-		int			center = assignments[i];
-
-		state->typeInfo->sumCenter(VectorArrayGet(state->samples, i), state->dimensions, state->batchSums + (Size) center * state->dimensions);
-		state->batchCounts[center]++;
-	}
+	GroupByCenter(state, order, state->samples->length, assignments);
 
 	for (int j = 0; j < state->numCenters; j++)
 	{
-		if (state->batchCounts[j] == 0)
+		if (state->groupCounts[j] == 0)
 			continue;
 
-		memcpy(CenterSum(state, j), state->batchSums + (Size) j * state->dimensions, sizeof(float) * state->dimensions);
-		state->counts[j] = state->batchCounts[j];
+		memcpy(CenterSum(state, j), GroupSum(state, j), sizeof(float) * state->dimensions);
+		state->counts[j] = state->groupCounts[j];
 		SetCenter(state, j);
 	}
 }
@@ -360,14 +398,14 @@ Emeans(Relation index, VectorArray samples, VectorArray centers, int dimensions,
 	/* Calculate allocation sizes */
 	Size		sumsSize = mul_size(sizeof(float), mul_size(numCenters, dimensions));
 	Size		countsSize = mul_size(sizeof(double), numCenters);
-	Size		batchCountsSize = mul_size(sizeof(int), numCenters);
+	Size		centerIndexSize = mul_size(sizeof(int), numCenters);
 	Size		samplesIndexSize = mul_size(sizeof(int), numSamples);
 	Size		totalSize = memoryUsed;
 
-	totalSize = add_size(totalSize, mul_size(2, sumsSize));
+	totalSize = add_size(totalSize, sumsSize);
 	totalSize = add_size(totalSize, countsSize);
-	totalSize = add_size(totalSize, batchCountsSize);
-	totalSize = add_size(totalSize, mul_size(2, samplesIndexSize));
+	totalSize = add_size(totalSize, mul_size(2, centerIndexSize));
+	totalSize = add_size(totalSize, mul_size(3, samplesIndexSize));
 
 	/* Check memory requirements */
 	IvfflatCheckMemoryUsage(totalSize);
@@ -382,10 +420,13 @@ Emeans(Relation index, VectorArray samples, VectorArray centers, int dimensions,
 	state.centers = centers;
 	state.sums = palloc_extended(sumsSize, MCXT_ALLOC_HUGE);
 	state.counts = palloc(countsSize);
-	state.batchSums = palloc_extended(sumsSize, MCXT_ALLOC_HUGE);
-	state.batchCounts = palloc(batchCountsSize);
+	state.groupCounts = palloc(centerIndexSize);
+	state.groupStarts = palloc(centerIndexSize);
+	state.grouped = palloc(samplesIndexSize);
+	state.groupSum = palloc_array_checked(float, dimensions);
 	state.scratch = palloc_array_checked(float, dimensions);
-	state.candidate = palloc(centers->itemsize);
+	/* Zero so padding written to the index is initialized */
+	state.candidate = palloc0(centers->itemsize);
 	state.normCtx = AllocSetContextCreate(CurrentMemoryContext,
 										  "Ivfflat norm temporary context",
 										  ALLOCSET_DEFAULT_SIZES);
@@ -414,7 +455,7 @@ Emeans(Relation index, VectorArray samples, VectorArray centers, int dimensions,
 		}
 	}
 
-	FinalizeCenters(&state, assignments);
+	FinalizeCenters(&state, order, assignments);
 }
 
 /*

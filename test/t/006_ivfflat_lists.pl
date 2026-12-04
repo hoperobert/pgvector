@@ -24,10 +24,10 @@ my $res = $node->safe_psql("postgres", "EXPLAIN SELECT v FROM tst ORDER BY v <->
 like($res, qr/lists100/);
 unlike($res, qr/lists50/);
 
-# Test errors with too much memory
+# Test e-means fits in memory where Elkan k-means needed samples x lists distances
 my ($ret, $stdout, $stderr) = $node->psql("postgres",
 	"CREATE INDEX lists10000 ON tst USING ivfflat (v vector_l2_ops) WITH (lists = 10000);"
 );
-like($stderr, qr/(memory required is)|(invalid memory allocation request size)/);
+is($ret, 0, $stderr);
 
 done_testing();

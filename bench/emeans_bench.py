@@ -120,7 +120,8 @@ def recall(conn, table, operator, queries, expected):
 def run(variant):
     results = []
     with connect() as conn:
-        conn.execute("SET maintenance_work_mem = '8GB'")
+        # Windows caps this just under 2GB
+        conn.execute("SET maintenance_work_mem = '2047MB'")
         conn.execute("SET max_parallel_maintenance_workers = 0")
         conn.execute("SET client_min_messages = info")
         for table in DATASETS:
@@ -168,7 +169,7 @@ def report(before, after):
             f"| {a['dataset']} | {a['opclass'].removesuffix('_ops')}, {a['lists']} lists "
             f"| {a['kmeans_seconds']:.2f}s → {b['kmeans_seconds']:.2f}s ({a['kmeans_seconds'] / b['kmeans_seconds']:.1f}×) "
             f"| {a['build_seconds']:.1f}s → {b['build_seconds']:.1f}s "
-            f"| {100 * (b['inertia'] / a['inertia'] - 1):+.2f}% | {recalls} |"
+            f"| {100 * (b['inertia'] - a['inertia']) / abs(a['inertia']):+.2f}% | {recalls} |"
         )
 
 

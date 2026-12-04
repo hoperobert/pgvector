@@ -3,6 +3,9 @@ on: [push, workflow_dispatch]
 jobs:
   bench:
     runs-on: ubuntu-24.04
+    env:
+      # Report clustering time and inertia for each build
+      PG_CFLAGS: -DIVFFLAT_BENCH -DIVFFLAT_KMEANS_DEBUG
     steps:
       - uses: actions/checkout@v7
         with:
@@ -25,4 +28,4 @@ jobs:
           export PG_CONFIG=`which pg_config`
           make -C emeans && sudo --preserve-env=PG_CONFIG make -C emeans install
           python emeans/bench/emeans_bench.py run e-means
-      - run: python emeans/bench/emeans_bench.py report k-means e-means >> $GITHUB_STEP_SUMMARY
+      - run: python emeans/bench/emeans_bench.py report k-means e-means | tee -a $GITHUB_STEP_SUMMARY

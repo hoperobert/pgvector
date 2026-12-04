@@ -50,7 +50,7 @@ typedef struct EmeansState
 	float	   *groupSum;		/* s_j for one center */
 	float	   *scratch;
 	Pointer		candidate;
-	MemoryContext normCtx;
+	MemoryContext tmpCtx;		/* for normalizing and distances */
 }			EmeansState;
 
 /*
@@ -129,7 +129,7 @@ SetCenter(EmeansState * state, int center)
 		if (!IvfflatCheckNorm(state->normprocinfo, state->collation, value))
 			return;
 
-		oldCtx = MemoryContextSwitchTo(state->normCtx);
+		oldCtx = MemoryContextSwitchTo(state->tmpCtx);
 		value = IvfflatNormValue(state->typeInfo, state->collation, value);
 		MemoryContextSwitchTo(oldCtx);
 	}
@@ -137,7 +137,7 @@ SetCenter(EmeansState * state, int center)
 	VectorArraySet(state->centers, center, DatumGetPointer(value));
 
 	if (state->normprocinfo != NULL)
-		MemoryContextReset(state->normCtx);
+		MemoryContextReset(state->tmpCtx);
 }
 
 /*
@@ -149,6 +149,9 @@ ClosestCenter(EmeansState * state, Datum sample)
 	double		minDistance = DBL_MAX;
 	int			closestCenter = 0;
 
+	/* Distances are allocated where float8 is not pass-by-value */
+	MemoryContext oldCtx = MemoryContextSwitchTo(state->tmpCtx);
+
 	for (int j = 0; j < state->numCenters; j++)
 	{
 		double		distance = DatumGetFloat8(FunctionCall2Coll(state->procinfo, state->collation, sample, PointerGetDatum(VectorArrayGet(state->centers, j))));
@@ -159,6 +162,9 @@ ClosestCenter(EmeansState * state, Datum sample)
 			closestCenter = j;
 		}
 	}
+
+	MemoryContextSwitchTo(oldCtx);
+	MemoryContextReset(state->tmpCtx);
 
 	return closestCenter;
 }
@@ -427,9 +433,9 @@ Emeans(Relation index, VectorArray samples, VectorArray centers, int dimensions,
 	state.scratch = palloc_array_checked(float, dimensions);
 	/* Zero so padding written to the index is initialized */
 	state.candidate = palloc0(centers->itemsize);
-	state.normCtx = AllocSetContextCreate(CurrentMemoryContext,
-										  "Ivfflat norm temporary context",
-										  ALLOCSET_DEFAULT_SIZES);
+	state.tmpCtx = AllocSetContextCreate(CurrentMemoryContext,
+										 "Ivfflat e-means temporary context",
+										 ALLOCSET_DEFAULT_SIZES);
 
 	order = palloc(samplesIndexSize);
 	assignments = palloc(samplesIndexSize);

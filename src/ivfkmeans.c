@@ -1,7 +1,6 @@
 #include "postgres.h"
 
 #include <float.h>
-#include <limits.h>
 #include <math.h>
 
 #include "access/genam.h"
@@ -16,90 +15,406 @@
 #endif
 
 /*
- * Initialize with kmeans++
+ * e-means: mini-batch k-means with an exponential moving average of each
+ * cluster's sum and count, a cosine-decayed step and dead cluster revival.
  *
- * https://theory.stanford.edu/~sergei/papers/kMeansPP-soda.pdf
+ * e-means: outperforming k-means (in one-tenth the epochs)
+ * https://arxiv.org/abs/2611.09501
+ *
+ * Batch size and initial step follow the paper's scaling laws (Table 2),
+ * which were fit with n/k >= 8.
  */
-static void
-InitCenters(Relation index, VectorArray samples, VectorArray centers, float *lowerBound)
+#define EMEANS_EPOCHS			3
+#define EMEANS_INITIAL_COUNT	1e-10	/* initial centers carry almost no weight */
+#define EMEANS_FINAL_STEP		0.1		/* step decays to this fraction of its start */
+#define EMEANS_REVIVE_INTERVAL	5		/* batches between dead cluster checks */
+#define EMEANS_REVIVE_THRESHOLD 0.1		/* dead below this fraction of mean count */
+#define EMEANS_SPLIT_DELTA		(1.0f / 128)	/* bfloat16 machine epsilon */
+
+typedef struct EmeansState
 {
 	FmgrInfo   *procinfo;
+	FmgrInfo   *normprocinfo;
 	Oid			collation;
-	float	   *weight = palloc_array_checked(float, samples->length);
-	int			numCenters = centers->maxlen;
-	int			numSamples = samples->length;
+	const IvfflatTypeInfo *typeInfo;
+	int			dimensions;
+	int			numCenters;
+	VectorArray samples;
+	VectorArray centers;		/* c_j = S_j / N_j, in the index type */
+	float	   *sums;			/* S_j: moving average of batch sums */
+	double	   *counts;			/* N_j: moving average of batch counts */
+	float	   *batchSums;		/* s_j: sum of points assigned this batch */
+	int		   *batchCounts;	/* n_j: count of points assigned this batch */
+	float	   *scratch;
+	Pointer		candidate;
+	MemoryContext normCtx;
+}			EmeansState;
 
-	procinfo = index_getprocinfo(index, 1, IVFFLAT_KMEANS_DISTANCE_PROC);
-	collation = index->rd_indcollation[0];
+/*
+ * Batch size B = 0.035 k^0.13 n^0.88 T^0.81, as a power of two (Eq. 7)
+ */
+static int
+EmeansBatchSize(int numSamples, int numCenters, int epochs)
+{
+	double		size = 0.035 * pow(numCenters, 0.13) * pow(numSamples, 0.88) * pow(epochs, 0.81);
 
-	/* Choose an initial center uniformly at random */
-	VectorArrayAdd(centers, VectorArrayGet(samples, pg_prng_uint32(&pg_global_prng_state) % samples->length));
+	/* The paper uses a smaller batch for larger datasets */
+	if (numSamples > 2000000)
+		size /= 8;
 
-	for (int i = 0; i < numSamples; i++)
-		weight[i] = FLT_MAX;
+	if (size <= 1)
+		return 1;
 
-	for (int i = 0; i < numCenters; i++)
-	{
-		int			j;
-		double		sum;
-		double		choice;
-
-		CHECK_FOR_INTERRUPTS();
-
-		sum = 0.0;
-
-		for (j = 0; j < numSamples; j++)
-		{
-			Datum		vec = PointerGetDatum(VectorArrayGet(samples, j));
-			double		distance;
-
-			/* Only need to compute distance for new center */
-			/* TODO Use triangle inequality to reduce distance calculations */
-			distance = DatumGetFloat8(FunctionCall2Coll(procinfo, collation, vec, PointerGetDatum(VectorArrayGet(centers, i))));
-
-			/* Set lower bound */
-			lowerBound[(Size) j * numCenters + i] = distance;
-
-			/* Use distance squared for weighted probability distribution */
-			distance *= distance;
-
-			if (distance < weight[j])
-				weight[j] = distance;
-
-			sum += weight[j];
-		}
-
-		/* Only compute lower bound on last iteration */
-		if (i + 1 == numCenters)
-			break;
-
-		/* Choose new center using weighted probability distribution. */
-		choice = sum * pg_prng_double(&pg_global_prng_state);
-		for (j = 0; j < numSamples - 1; j++)
-		{
-			choice -= weight[j];
-			if (choice <= 0)
-				break;
-		}
-
-		VectorArrayAdd(centers, VectorArrayGet(samples, j));
-	}
-
-	pfree(weight);
+	return Min(1 << (int) rint(log2(size)), numSamples);
 }
 
 /*
- * Norm centers
+ * Initial step alpha0 = min(0.824 k^-0.46 B^0.90 n^-0.45 T^-0.11, 1) (Eq. 6)
+ */
+static double
+EmeansInitialStep(int numSamples, int numCenters, int batchSize, int epochs)
+{
+	double		step = 0.824 * pow(numCenters, -0.46) * pow(batchSize, 0.90) * pow(numSamples, -0.45) * pow(epochs, -0.11);
+
+	return Min(step, 1.0);
+}
+
+/*
+ * Cosine schedule from alpha0 down to EMEANS_FINAL_STEP * alpha0 (Eq. 5)
+ */
+static double
+EmeansStep(double initialStep, int batch, int totalBatches)
+{
+	double		cosine = 0.5 * (1 + cos(M_PI * batch / totalBatches));
+
+	return initialStep * (EMEANS_FINAL_STEP + (1 - EMEANS_FINAL_STEP) * cosine);
+}
+
+static inline float *
+CenterSum(EmeansState * state, int center)
+{
+	return state->sums + (Size) center * state->dimensions;
+}
+
+/*
+ * Write S_j / N_j to the center, keeping the previous center
+ * if it cannot be normalized
  */
 static void
-NormCenters(const IvfflatTypeInfo * typeInfo, Oid collation, VectorArray centers, int dimensions)
+SetCenter(EmeansState * state, int center)
 {
-	MemoryContext normCtx = AllocSetContextCreate(CurrentMemoryContext,
-												  "Ivfflat norm temporary context",
-												  ALLOCSET_DEFAULT_SIZES);
+	float	   *sum = CenterSum(state, center);
+	double		count = state->counts[center];
+	Datum		value = PointerGetDatum(state->candidate);
 
-	IvfflatNormVectors(typeInfo, collation, centers, dimensions, normCtx);
-	MemoryContextDelete(normCtx);
+	for (int i = 0; i < state->dimensions; i++)
+	{
+		float		x = sum[i] / count;
+
+		if (isinf(x))
+			x = x > 0 ? FLT_MAX : -FLT_MAX;
+
+		state->scratch[i] = x;
+	}
+
+	state->typeInfo->updateCenter(state->candidate, state->dimensions, state->scratch);
+
+	if (state->normprocinfo != NULL)
+	{
+		MemoryContext oldCtx;
+
+		if (!IvfflatCheckNorm(state->normprocinfo, state->collation, value))
+			return;
+
+		oldCtx = MemoryContextSwitchTo(state->normCtx);
+		value = IvfflatNormValue(state->typeInfo, state->collation, value);
+		MemoryContextSwitchTo(oldCtx);
+	}
+
+	VectorArraySet(state->centers, center, DatumGetPointer(value));
+
+	if (state->normprocinfo != NULL)
+		MemoryContextReset(state->normCtx);
+}
+
+/*
+ * Find the closest center
+ */
+static int
+ClosestCenter(EmeansState * state, Datum sample)
+{
+	double		minDistance = DBL_MAX;
+	int			closestCenter = 0;
+
+	for (int j = 0; j < state->numCenters; j++)
+	{
+		double		distance = DatumGetFloat8(FunctionCall2Coll(state->procinfo, state->collation, sample, PointerGetDatum(VectorArrayGet(state->centers, j))));
+
+		if (distance < minDistance)
+		{
+			minDistance = distance;
+			closestCenter = j;
+		}
+	}
+
+	return closestCenter;
+}
+
+/*
+ * Shuffle with Fisher-Yates
+ */
+static void
+Shuffle(int *order, int length)
+{
+	for (int i = length - 1; i > 0; i--)
+	{
+		int			j = pg_prng_uint32(&pg_global_prng_state) % (i + 1);
+		int			tmp = order[i];
+
+		order[i] = order[j];
+		order[j] = tmp;
+	}
+}
+
+/*
+ * Start from distinct random samples with negligible weight
+ */
+static void
+InitCenters(EmeansState * state, int *order)
+{
+	int			numSamples = state->samples->length;
+
+	Shuffle(order, numSamples);
+
+	for (int j = 0; j < state->numCenters; j++)
+	{
+		float	   *sum = CenterSum(state, j);
+		Pointer		sample = VectorArrayGet(state->samples, order[j % numSamples]);
+
+		VectorArrayAdd(state->centers, sample);
+
+		memset(sum, 0, sizeof(float) * state->dimensions);
+		state->typeInfo->sumCenter(sample, state->dimensions, sum);
+		for (int i = 0; i < state->dimensions; i++)
+			sum[i] *= EMEANS_INITIAL_COUNT;
+
+		state->counts[j] = EMEANS_INITIAL_COUNT;
+	}
+}
+
+/*
+ * Pick a donor center with probability proportional to its count
+ */
+static int
+PickDonor(EmeansState * state, double totalCount)
+{
+	double		choice = totalCount * pg_prng_double(&pg_global_prng_state);
+	int			j;
+
+	for (j = 0; j < state->numCenters - 1; j++)
+	{
+		choice -= state->counts[j];
+		if (choice <= 0)
+			break;
+	}
+
+	return j;
+}
+
+/*
+ * Split a donor in two to replace each dead center, as Faiss does
+ */
+static void
+ReviveDeadCenters(EmeansState * state)
+{
+	double		totalCount = 0;
+	double		threshold;
+
+	for (int j = 0; j < state->numCenters; j++)
+		totalCount += state->counts[j];
+
+	threshold = EMEANS_REVIVE_THRESHOLD * totalCount / state->numCenters;
+
+	for (int j = 0; j < state->numCenters; j++)
+	{
+		int			donor;
+		float	   *deadSum;
+		float	   *donorSum;
+		double		count;
+
+		if (state->counts[j] >= threshold)
+			continue;
+
+		donor = PickDonor(state, totalCount);
+		if (donor == j)
+			continue;
+
+		deadSum = CenterSum(state, j);
+		donorSum = CenterSum(state, donor);
+
+		/* Halve the donor and nudge the halves apart */
+		for (int i = 0; i < state->dimensions; i++)
+		{
+			float		delta = (i % 2 == 0 ? EMEANS_SPLIT_DELTA : -EMEANS_SPLIT_DELTA) * donorSum[i] / 2;
+
+			deadSum[i] = donorSum[i] / 2 + delta;
+			donorSum[i] = donorSum[i] / 2 - delta;
+		}
+
+		totalCount -= state->counts[j];
+		count = state->counts[donor] / 2;
+		state->counts[j] = count;
+		state->counts[donor] = count;
+
+		SetCenter(state, j);
+		SetCenter(state, donor);
+	}
+}
+
+/*
+ * Assign a batch and fold it into the moving averages (Eq. 2)
+ */
+static void
+UpdateBatch(EmeansState * state, const int *batch, int batchSize, double step, int *assignments)
+{
+	Size		sumsLength = (Size) state->numCenters * state->dimensions;
+
+	memset(state->batchSums, 0, sizeof(float) * sumsLength);
+	memset(state->batchCounts, 0, sizeof(int) * state->numCenters);
+
+	for (int b = 0; b < batchSize; b++)
+	{
+		int			i = batch[b];
+		Pointer		sample = VectorArrayGet(state->samples, i);
+		int			center;
+
+		/* Can take a while, so ensure we can interrupt */
+		CHECK_FOR_INTERRUPTS();
+
+		center = ClosestCenter(state, PointerGetDatum(sample));
+		assignments[i] = center;
+
+		state->typeInfo->sumCenter(sample, state->dimensions, state->batchSums + (Size) center * state->dimensions);
+		state->batchCounts[center]++;
+	}
+
+	for (Size i = 0; i < sumsLength; i++)
+		state->sums[i] = (1 - step) * state->sums[i] + step * state->batchSums[i];
+
+	for (int j = 0; j < state->numCenters; j++)
+	{
+		state->counts[j] = (1 - step) * state->counts[j] + step * state->batchCounts[j];
+
+		/* Centers without points keep their position since S_j and N_j decay together */
+		if (state->batchCounts[j] > 0)
+			SetCenter(state, j);
+	}
+}
+
+/*
+ * Replace each center with the mean of the points assigned to it
+ * in the last epoch, which can only lower the loss
+ */
+static void
+FinalizeCenters(EmeansState * state, const int *assignments)
+{
+	memset(state->batchSums, 0, sizeof(float) * state->numCenters * state->dimensions);
+	memset(state->batchCounts, 0, sizeof(int) * state->numCenters);
+
+	for (int i = 0; i < state->samples->length; i++)
+	{
+		int			center = assignments[i];
+
+		state->typeInfo->sumCenter(VectorArrayGet(state->samples, i), state->dimensions, state->batchSums + (Size) center * state->dimensions);
+		state->batchCounts[center]++;
+	}
+
+	for (int j = 0; j < state->numCenters; j++)
+	{
+		if (state->batchCounts[j] == 0)
+			continue;
+
+		memcpy(CenterSum(state, j), state->batchSums + (Size) j * state->dimensions, sizeof(float) * state->dimensions);
+		state->counts[j] = state->batchCounts[j];
+		SetCenter(state, j);
+	}
+}
+
+/*
+ * Run e-means on the samples
+ */
+static void
+Emeans(Relation index, VectorArray samples, VectorArray centers, int dimensions, const IvfflatTypeInfo * typeInfo, Size memoryUsed)
+{
+	EmeansState state;
+	int			numCenters = centers->maxlen;
+	int			numSamples = samples->length;
+	int			batchSize = EmeansBatchSize(numSamples, numCenters, EMEANS_EPOCHS);
+	int			batchesPerEpoch = (numSamples + batchSize - 1) / batchSize;
+	int			totalBatches = EMEANS_EPOCHS * batchesPerEpoch;
+	double		initialStep = EmeansInitialStep(numSamples, numCenters, batchSize, EMEANS_EPOCHS);
+	int		   *order;
+	int		   *assignments;
+	int			batch = 0;
+
+	/* Calculate allocation sizes */
+	Size		sumsSize = mul_size(sizeof(float), mul_size(numCenters, dimensions));
+	Size		countsSize = mul_size(sizeof(double), numCenters);
+	Size		batchCountsSize = mul_size(sizeof(int), numCenters);
+	Size		samplesIndexSize = mul_size(sizeof(int), numSamples);
+	Size		totalSize = memoryUsed;
+
+	totalSize = add_size(totalSize, mul_size(2, sumsSize));
+	totalSize = add_size(totalSize, countsSize);
+	totalSize = add_size(totalSize, batchCountsSize);
+	totalSize = add_size(totalSize, mul_size(2, samplesIndexSize));
+
+	/* Check memory requirements */
+	IvfflatCheckMemoryUsage(totalSize);
+
+	state.procinfo = index_getprocinfo(index, 1, IVFFLAT_KMEANS_DISTANCE_PROC);
+	state.normprocinfo = IvfflatOptionalProcInfo(index, IVFFLAT_KMEANS_NORM_PROC);
+	state.collation = index->rd_indcollation[0];
+	state.typeInfo = typeInfo;
+	state.dimensions = dimensions;
+	state.numCenters = numCenters;
+	state.samples = samples;
+	state.centers = centers;
+	state.sums = palloc_extended(sumsSize, MCXT_ALLOC_HUGE);
+	state.counts = palloc(countsSize);
+	state.batchSums = palloc_extended(sumsSize, MCXT_ALLOC_HUGE);
+	state.batchCounts = palloc(batchCountsSize);
+	state.scratch = palloc_array_checked(float, dimensions);
+	state.candidate = palloc(centers->itemsize);
+	state.normCtx = AllocSetContextCreate(CurrentMemoryContext,
+										  "Ivfflat norm temporary context",
+										  ALLOCSET_DEFAULT_SIZES);
+
+	order = palloc(samplesIndexSize);
+	assignments = palloc(samplesIndexSize);
+	for (int i = 0; i < numSamples; i++)
+		order[i] = i;
+
+	InitCenters(&state, order);
+
+	for (int epoch = 0; epoch < EMEANS_EPOCHS; epoch++)
+	{
+		Shuffle(order, numSamples);
+
+		/* Split the epoch into batches of near-equal size */
+		for (int b = 0; b < batchesPerEpoch; b++)
+		{
+			int			start = (int) ((int64) b * numSamples / batchesPerEpoch);
+			int			end = (int) ((int64) (b + 1) * numSamples / batchesPerEpoch);
+
+			UpdateBatch(&state, order + start, end - start, EmeansStep(initialStep, batch, totalBatches), assignments);
+
+			if (++batch % EMEANS_REVIVE_INTERVAL == 0)
+				ReviveDeadCenters(&state);
+		}
+	}
+
+	FinalizeCenters(&state, assignments);
 }
 
 /*
@@ -124,339 +439,13 @@ RandomCenters(Relation index, VectorArray centers, int dimensions, const Ivfflat
 	}
 
 	if (normprocinfo != NULL)
-		NormCenters(typeInfo, collation, centers, dimensions);
-}
-
-#ifdef IVFFLAT_MEMORY
-/*
- * Show memory usage
- */
-static void
-ShowMemoryUsage(MemoryContext context, Size estimatedSize)
-{
-	elog(INFO, "total memory: %zu MB",
-		 MemoryContextMemAllocated(context, true) / (1024 * 1024));
-	elog(INFO, "estimated memory: %zu MB", estimatedSize / (1024 * 1024));
-}
-#endif
-
-/*
- * Compute new centers
- */
-static void
-ComputeNewCenters(VectorArray samples, int dimensions, float *agg, VectorArray newCenters, VectorArray prevCenters, int *centerCounts, int *closestCenters, FmgrInfo *normprocinfo, Oid collation, const IvfflatTypeInfo * typeInfo)
-{
-	int			numCenters = newCenters->length;
-	int			numSamples = samples->length;
-
-	/* Reset sum and count */
-	for (int i = 0; i < numCenters; i++)
 	{
-		float	   *x = agg + ((Size) i * dimensions);
+		MemoryContext normCtx = AllocSetContextCreate(CurrentMemoryContext,
+													  "Ivfflat norm temporary context",
+													  ALLOCSET_DEFAULT_SIZES);
 
-		for (int j = 0; j < dimensions; j++)
-			x[j] = 0.0;
-
-		centerCounts[i] = 0;
-	}
-
-	/* Increment sum and count of closest center */
-	for (int i = 0; i < numSamples; i++)
-	{
-		int			closestCenter = closestCenters[i];
-		float	   *x = agg + ((Size) closestCenter * dimensions);
-
-		typeInfo->sumCenter(VectorArrayGet(samples, i), dimensions, x);
-		centerCounts[closestCenter]++;
-	}
-
-	/* Set new centers */
-	for (int i = 0; i < numCenters; i++)
-	{
-		float	   *x = agg + ((Size) i * dimensions);
-
-		if (centerCounts[i] > 0)
-		{
-			/* Double avoids overflow, but requires more memory */
-			/* TODO Update bounds */
-			for (int j = 0; j < dimensions; j++)
-			{
-				if (isinf(x[j]))
-					x[j] = x[j] > 0 ? FLT_MAX : -FLT_MAX;
-			}
-
-			for (int j = 0; j < dimensions; j++)
-				x[j] /= centerCounts[i];
-		}
-		else
-		{
-			/* TODO Handle empty centers properly */
-			for (int j = 0; j < dimensions; j++)
-				x[j] = pg_prng_double(&pg_global_prng_state);
-		}
-
-		typeInfo->updateCenter(VectorArrayGet(newCenters, i), dimensions, x);
-	}
-
-	/* Normalize if needed */
-	if (normprocinfo != NULL)
-	{
-		NormCenters(typeInfo, collation, newCenters, dimensions);
-
-		for (int i = 0; i < numCenters; i++)
-		{
-			/* Use previous center if zero norm */
-			if (!IvfflatCheckNorm(normprocinfo, collation, PointerGetDatum(VectorArrayGet(newCenters, i))))
-				VectorArraySet(newCenters, i, VectorArrayGet(prevCenters, i));
-		}
-	}
-}
-
-/*
- * Use Elkan for performance. This requires distance function to satisfy triangle inequality.
- *
- * We use L2 distance for L2 (not L2 squared like index scan)
- * and angular distance for inner product and cosine distance
- *
- * https://www.aaai.org/Papers/ICML/2003/ICML03-022.pdf
- */
-static void
-ElkanKmeans(Relation index, VectorArray samples, VectorArray centers, int dimensions, const IvfflatTypeInfo * typeInfo, Size memoryUsed)
-{
-	FmgrInfo   *procinfo;
-	FmgrInfo   *normprocinfo;
-	Oid			collation;
-	int			numCenters = centers->maxlen;
-	int			numSamples = samples->length;
-	VectorArray newCenters;
-	float	   *agg;
-	int		   *centerCounts;
-	int		   *closestCenters;
-	float	   *lowerBound;
-	float	   *upperBound;
-	float	   *s;
-	float	   *halfcdist;
-	float	   *newcdist;
-
-	/* Calculate allocation sizes */
-	Size		newCentersSize = VECTOR_ARRAY_SIZE(numCenters, centers->itemsize);
-	Size		aggSize = mul_size(sizeof(float), mul_size(numCenters, dimensions));
-	Size		centerCountsSize = mul_size(sizeof(int), numCenters);
-	Size		closestCentersSize = mul_size(sizeof(int), numSamples);
-	Size		lowerBoundSize = mul_size(sizeof(float), mul_size(numSamples, numCenters));
-	Size		upperBoundSize = mul_size(sizeof(float), numSamples);
-	Size		sSize = mul_size(sizeof(float), numCenters);
-	Size		halfcdistSize = mul_size(sizeof(float), mul_size(numCenters, numCenters));
-	Size		newcdistSize = mul_size(sizeof(float), numCenters);
-
-	/* Calculate total size */
-	Size		totalSize = memoryUsed;
-
-	totalSize = add_size(totalSize, newCentersSize);
-	totalSize = add_size(totalSize, aggSize);
-	totalSize = add_size(totalSize, centerCountsSize);
-	totalSize = add_size(totalSize, closestCentersSize);
-	totalSize = add_size(totalSize, lowerBoundSize);
-	totalSize = add_size(totalSize, upperBoundSize);
-	totalSize = add_size(totalSize, sSize);
-	totalSize = add_size(totalSize, halfcdistSize);
-	totalSize = add_size(totalSize, newcdistSize);
-
-	/* Check memory requirements */
-	IvfflatCheckMemoryUsage(totalSize);
-
-	/* Ensure indexing does not overflow */
-	if (numCenters > INT_MAX / numCenters)
-		elog(ERROR, "Indexing overflow detected. Please report a bug.");
-
-	/* Set support functions */
-	procinfo = index_getprocinfo(index, 1, IVFFLAT_KMEANS_DISTANCE_PROC);
-	normprocinfo = IvfflatOptionalProcInfo(index, IVFFLAT_KMEANS_NORM_PROC);
-	collation = index->rd_indcollation[0];
-
-	/* Allocate space */
-	/* Use float instead of double to save memory */
-	agg = palloc(aggSize);
-	centerCounts = palloc(centerCountsSize);
-	closestCenters = palloc(closestCentersSize);
-	lowerBound = palloc_extended(lowerBoundSize, MCXT_ALLOC_HUGE);
-	upperBound = palloc(upperBoundSize);
-	s = palloc(sSize);
-	halfcdist = palloc_extended(halfcdistSize, MCXT_ALLOC_HUGE);
-	newcdist = palloc(newcdistSize);
-
-	/* Initialize new centers */
-	newCenters = VectorArrayInit(numCenters, centers->itemsize);
-	newCenters->length = numCenters;
-
-#ifdef IVFFLAT_MEMORY
-	ShowMemoryUsage(MemoryContextGetParent(CurrentMemoryContext), totalSize);
-#endif
-
-	/* Pick initial centers */
-	InitCenters(index, samples, centers, lowerBound);
-
-	/* Assign each x to its closest initial center c(x) = argmin d(x,c) */
-	for (int j = 0; j < numSamples; j++)
-	{
-		float		minDistance = FLT_MAX;
-		int			closestCenter = 0;
-
-		/* Find closest center */
-		for (int k = 0; k < numCenters; k++)
-		{
-			/* TODO Use Lemma 1 in k-means++ initialization */
-			float		distance = lowerBound[(Size) j * numCenters + k];
-
-			if (distance < minDistance)
-			{
-				minDistance = distance;
-				closestCenter = k;
-			}
-		}
-
-		upperBound[j] = minDistance;
-		closestCenters[j] = closestCenter;
-	}
-
-	/* Give 500 iterations to converge */
-	for (int iteration = 0; iteration < 500; iteration++)
-	{
-		int			changes = 0;
-		bool		rjreset;
-
-		/* Can take a while, so ensure we can interrupt */
-		CHECK_FOR_INTERRUPTS();
-
-		/* Step 1: For all centers, compute distance */
-		for (int j = 0; j < numCenters; j++)
-		{
-			Datum		vec = PointerGetDatum(VectorArrayGet(centers, j));
-
-			for (int k = j + 1; k < numCenters; k++)
-			{
-				float		distance = 0.5 * DatumGetFloat8(FunctionCall2Coll(procinfo, collation, vec, PointerGetDatum(VectorArrayGet(centers, k))));
-
-				halfcdist[(Size) j * numCenters + k] = distance;
-				halfcdist[(Size) k * numCenters + j] = distance;
-			}
-		}
-
-		/* For all centers c, compute s(c) */
-		for (int j = 0; j < numCenters; j++)
-		{
-			float		minDistance = FLT_MAX;
-
-			for (int k = 0; k < numCenters; k++)
-			{
-				float		distance;
-
-				if (j == k)
-					continue;
-
-				distance = halfcdist[(Size) j * numCenters + k];
-				if (distance < minDistance)
-					minDistance = distance;
-			}
-
-			s[j] = minDistance;
-		}
-
-		rjreset = iteration != 0;
-
-		for (int j = 0; j < numSamples; j++)
-		{
-			bool		rj;
-
-			/* Step 2: Identify all points x such that u(x) <= s(c(x)) */
-			if (upperBound[j] <= s[closestCenters[j]])
-				continue;
-
-			rj = rjreset;
-
-			for (int k = 0; k < numCenters; k++)
-			{
-				Datum		vec;
-				float		dxcx;
-
-				/* Step 3: For all remaining points x and centers c */
-				if (k == closestCenters[j])
-					continue;
-
-				if (upperBound[j] <= lowerBound[(Size) j * numCenters + k])
-					continue;
-
-				if (upperBound[j] <= halfcdist[(Size) closestCenters[j] * numCenters + k])
-					continue;
-
-				vec = PointerGetDatum(VectorArrayGet(samples, j));
-
-				/* Step 3a */
-				if (rj)
-				{
-					dxcx = DatumGetFloat8(FunctionCall2Coll(procinfo, collation, vec, PointerGetDatum(VectorArrayGet(centers, closestCenters[j]))));
-
-					/* d(x,c(x)) computed, which is a form of d(x,c) */
-					lowerBound[(Size) j * numCenters + closestCenters[j]] = dxcx;
-					upperBound[j] = dxcx;
-
-					rj = false;
-				}
-				else
-					dxcx = upperBound[j];
-
-				/* Step 3b */
-				if (dxcx > lowerBound[(Size) j * numCenters + k] || dxcx > halfcdist[(Size) closestCenters[j] * numCenters + k])
-				{
-					float		dxc = DatumGetFloat8(FunctionCall2Coll(procinfo, collation, vec, PointerGetDatum(VectorArrayGet(centers, k))));
-
-					/* d(x,c) calculated */
-					lowerBound[(Size) j * numCenters + k] = dxc;
-
-					if (dxc < dxcx)
-					{
-						closestCenters[j] = k;
-
-						/* c(x) changed */
-						upperBound[j] = dxc;
-
-						changes++;
-					}
-				}
-			}
-		}
-
-		/* Step 4: For each center c, let m(c) be mean of all points assigned */
-		ComputeNewCenters(samples, dimensions, agg, newCenters, centers, centerCounts, closestCenters, normprocinfo, collation, typeInfo);
-
-		/* Step 5 */
-		for (int j = 0; j < numCenters; j++)
-			newcdist[j] = DatumGetFloat8(FunctionCall2Coll(procinfo, collation, PointerGetDatum(VectorArrayGet(centers, j)), PointerGetDatum(VectorArrayGet(newCenters, j))));
-
-		for (int j = 0; j < numSamples; j++)
-		{
-			for (int k = 0; k < numCenters; k++)
-			{
-				float		distance = lowerBound[(Size) j * numCenters + k] - newcdist[k];
-
-				if (distance < 0)
-					distance = 0;
-
-				lowerBound[(Size) j * numCenters + k] = distance;
-			}
-		}
-
-		/* Step 6 */
-		/* We reset r(x) before Step 3 in the next iteration */
-		for (int j = 0; j < numSamples; j++)
-			upperBound[j] += newcdist[closestCenters[j]];
-
-		/* Step 7 */
-		for (int j = 0; j < numCenters; j++)
-			VectorArraySet(centers, j, VectorArrayGet(newCenters, j));
-
-		if (changes == 0 && iteration != 0)
-			break;
+		IvfflatNormVectors(typeInfo, collation, centers, dimensions, normCtx);
+		MemoryContextDelete(normCtx);
 	}
 }
 
@@ -521,8 +510,8 @@ CheckCenters(Relation index, VectorArray centers, int dimensions, const IvfflatT
 }
 
 /*
- * Perform naive k-means centering
- * We use spherical k-means for inner product and cosine
+ * Compute centers with e-means
+ * We use spherical centers for inner product and cosine
  */
 void
 IvfflatKmeans(Relation index, VectorArray samples, VectorArray centers, int dimensions, const IvfflatTypeInfo * typeInfo, Size memoryUsed)
@@ -535,7 +524,7 @@ IvfflatKmeans(Relation index, VectorArray samples, VectorArray centers, int dime
 	if (samples->length == 0)
 		RandomCenters(index, centers, dimensions, typeInfo);
 	else
-		ElkanKmeans(index, samples, centers, dimensions, typeInfo, memoryUsed);
+		Emeans(index, samples, centers, dimensions, typeInfo, memoryUsed);
 
 	CheckCenters(index, centers, dimensions, typeInfo);
 

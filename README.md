@@ -2,6 +2,8 @@
 
 Open-source vector similarity search for Postgres
 
+> **This fork** builds IVFFlat lists with [e-means](https://arxiv.org/abs/2611.09501) instead of k-means++ and Elkan k-means: mini-batch updates of a moving average of each list's sum and count, a cosine-decayed step from the paper's scaling laws, dead-list revival by splitting, and a final pass that sets each center to the mean of its points. It runs 3 epochs over the sample and drops Elkan's samples × lists distance matrix, so it needs far less `maintenance_work_mem`. See [src/ivfkmeans.c](src/ivfkmeans.c) and the [benchmark](bench/emeans_bench.py).
+
 Store your vectors with the rest of your data. Supports:
 
 - exact and approximate nearest neighbor search

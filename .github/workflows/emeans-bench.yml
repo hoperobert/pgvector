@@ -1,0 +1,28 @@
+name: emeans-bench
+on: [push, workflow_dispatch]
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: emeans
+      - uses: actions/checkout@v7
+        with:
+          repository: pgvector/pgvector
+          path: upstream
+      - uses: ankane/setup-postgres@v1
+        with:
+          postgres-version: 18
+          dev-files: true
+      - run: pip install numpy "psycopg[binary]"
+      - run: |
+          export PG_CONFIG=`which pg_config`
+          make -C upstream && sudo --preserve-env=PG_CONFIG make -C upstream install
+          python emeans/bench/emeans_bench.py load
+          python emeans/bench/emeans_bench.py run k-means
+      - run: |
+          export PG_CONFIG=`which pg_config`
+          make -C emeans && sudo --preserve-env=PG_CONFIG make -C emeans install
+          python emeans/bench/emeans_bench.py run e-means
+      - run: python emeans/bench/emeans_bench.py report k-means e-means >> $GITHUB_STEP_SUMMARY
